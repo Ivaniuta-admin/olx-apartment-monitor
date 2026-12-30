@@ -14,17 +14,13 @@ from dotenv import load_dotenv
 load_dotenv()
 
 # ==== НАЛАШТУВАННЯ ====
-# Посилання на видачу OLX з потрібними фільтрами (місто, ціна, сортування за датою).
-# Задається через змінну OLX_SEARCH_URL; нижче лише приклад.
-DEFAULT_SEARCH_URL = "https://www.olx.ua/uk/nedvizhimost/kvartiry/dolgosrochnaya-arenda-kvartir/kiev/?currency=UAH&search%5Border%5D=created_at:desc&search%5Bfilter_float_price:to%5D=20000"
-SEARCH_URL = os.environ.get("OLX_SEARCH_URL") or DEFAULT_SEARCH_URL
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+PROFILES_FILE = os.path.join(SCRIPT_DIR, "profiles.json")
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
-_chat_ids_raw = os.environ.get("TELEGRAM_CHAT_IDS", "")
-TELEGRAM_CHAT_IDS = [c.strip() for c in _chat_ids_raw.split(",") if c.strip()]
 
-CHECK_INTERVAL_MIN_SECONDS = 60   # мінімальний інтервал між перевірками (1 хв)
-CHECK_INTERVAL_MAX_SECONDS = 180  # максимальний інтервал між перевірками (3 хв)
+CHECK_INTERVAL_MIN_SECONDS = 60   # мінімальний інтервал між перевірками (1 хв) - для --loop
+CHECK_INTERVAL_MAX_SECONDS = 180  # максимальний інтервал між перевірками (3 хв) - для --loop
 
 # Робочі години (за київським часом) - поза цим вікном скрипт не перевіряє
 # оголошення і нічого не шле. Автоматично враховує перехід на літній/зимовий час.
@@ -32,15 +28,13 @@ ACTIVE_HOURS_TZ = ZoneInfo("Europe/Kyiv")
 ACTIVE_HOUR_START = 8   # 08:00 включно
 ACTIVE_HOUR_END = 22    # до 22:00 (не включно)
 
+ERROR_LOG = os.path.join(SCRIPT_DIR, "olx_monitor_error.log")
+LOCK_FILE = os.path.join(SCRIPT_DIR, "olx_monitor.lock")
+
 
 def is_within_active_hours():
     now = datetime.now(ACTIVE_HOURS_TZ)
     return ACTIVE_HOUR_START <= now.hour < ACTIVE_HOUR_END
-
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-SEEN_FILE = os.path.join(SCRIPT_DIR, "seen_ids.json")
-ERROR_LOG = os.path.join(SCRIPT_DIR, "olx_monitor_error.log")
-LOCK_FILE = os.path.join(SCRIPT_DIR, "olx_monitor.lock")
 
 
 def log_error(message):
@@ -49,29 +43,79 @@ def log_error(message):
         f.write(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {message}\n")
 
 
-def check_config():
-    """Перевіряє, що обов'язкові налаштування (токен, chat_id) задані."""
+# ==== ПРОФІЛІ ПОШУКУ ====
+# Кожен профіль - окремий набір фільтрів (посилання OLX, виключені райони) і
+# окремий список отримувачів у Telegram. Профілі описані в profiles.json,
+# щоб додавати нові пошуки (для друзів, під іншу квартиру тощо) без правок коду.
+
+def load_profiles():
+    if os.path.exists(PROFILES_FILE):
+        with open(PROFILES_FILE, "r", encoding="utf-8") as f:
+            profiles = json.load(f)
+        if not profiles:
+            raise SystemExit(f"Помилка: {PROFILES_FILE} порожній - додайте хоча б один профіль.")
+        return profiles
+
+    # Зворотна сумісність: якщо profiles.json відсутній, але задано старі змінні
+    # середовища (TELEGRAM_CHAT_IDS / OLX_SEARCH_URL) - працюємо як один профіль
+    legacy_chat_ids = os.environ.get("TELEGRAM_CHAT_IDS")
+    if legacy_chat_ids:
+        return [{
+            "id": "default",
+            "label": "За замовчуванням",
+            "search_url": os.environ.get("OLX_SEARCH_URL", ""),
+            "exclude_keywords": [],
+            "chat_ids_env": "TELEGRAM_CHAT_IDS",
+        }]
+
+    raise SystemExit(
+        f"Помилка: не знайдено ні {PROFILES_FILE}, ні змінної TELEGRAM_CHAT_IDS. "
+        "Створіть profiles.json (див. приклад у репозиторії) або задайте TELEGRAM_CHAT_IDS."
+    )
+
+
+def get_profile_chat_ids(profile):
+    env_name = profile.get("chat_ids_env", "TELEGRAM_CHAT_IDS")
+    raw = os.environ.get(env_name, "")
+    return [c.strip() for c in raw.split(",") if c.strip()]
+
+
+def seen_file_for(profile):
+    return os.path.join(SCRIPT_DIR, f"seen_ids_{profile['id']}.json")
+
+
+def check_config(profiles):
     if not TELEGRAM_TOKEN:
         raise SystemExit(
             "Помилка: не задано TELEGRAM_TOKEN. Створіть файл .env на основі .env.example "
             "або задайте змінну середовища TELEGRAM_TOKEN."
         )
-    if not TELEGRAM_CHAT_IDS:
-        raise SystemExit(
-            "Помилка: не задано TELEGRAM_CHAT_IDS. Створіть файл .env на основі .env.example "
-            "або задайте змінну середовища TELEGRAM_CHAT_IDS (через кому)."
-        )
+    any_recipients = False
+    for profile in profiles:
+        if not profile.get("search_url"):
+            log_error(f"Профіль '{profile['id']}': не задано search_url - профіль буде пропущено.")
+            continue
+        if not get_profile_chat_ids(profile):
+            log_error(
+                f"Профіль '{profile['id']}': не задано отримувачів у змінній "
+                f"{profile.get('chat_ids_env', 'TELEGRAM_CHAT_IDS')} - профіль буде пропущено."
+            )
+            continue
+        any_recipients = True
+    if not any_recipients:
+        raise SystemExit("Помилка: жоден профіль не має одночасно search_url і отримувачів. Перевірте profiles.json і секрети.")
 
 
-def load_seen_ids():
-    if os.path.exists(SEEN_FILE):
-        with open(SEEN_FILE, "r", encoding="utf-8") as f:
+def load_seen_ids(profile):
+    seen_file = seen_file_for(profile)
+    if os.path.exists(seen_file):
+        with open(seen_file, "r", encoding="utf-8") as f:
             return set(json.load(f))
     return set()
 
 
-def save_seen_ids(seen_ids):
-    with open(SEEN_FILE, "w", encoding="utf-8") as f:
+def save_seen_ids(profile, seen_ids):
+    with open(seen_file_for(profile), "w", encoding="utf-8") as f:
         json.dump(list(seen_ids), f)
 
 
@@ -98,8 +142,34 @@ def extract_listing_id(url):
     return match.group(1) if match else url
 
 
-def fetch_listings():
-    """Завантажує і парсить сторінку пошуку OLX."""
+def extract_room_count(card_text):
+    """Визначає кількість кімнат з усього тексту картки оголошення
+    (назва + параметри), бо OLX показує її то в заголовку, то окремим
+    рядком параметрів. Повертає int або None, якщо не вдалось визначити."""
+    text = card_text.lower()
+
+    if re.search(r"студ", text):
+        return 1
+    if re.search(r"одно\s*-?\s*(?:кімн|комн)", text):
+        return 1
+    if re.search(r"дво\s*-?\s*(?:кімн|комн)", text):
+        return 2
+    if re.search(r"три\s*-?\s*(?:кімн|комн)", text):
+        return 3
+
+    match = re.search(r"(\d+)\s*-?\s*(?:кімн|комн)", text)
+    if match:
+        return int(match.group(1))
+
+    match = re.search(r"к[іи]мнат[аиі]?\s*[:\-]?\s*(\d+)", text)
+    if match:
+        return int(match.group(1))
+
+    return None
+
+
+def fetch_listings(search_url, debug_tag=""):
+    """Завантажує і парсить сторінку пошуку OLX за конкретним посиланням."""
     listings = []
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
@@ -114,10 +184,10 @@ def fetch_listings():
         page = context.new_page()
 
         try:
-            page.goto(SEARCH_URL, wait_until="domcontentloaded", timeout=45000)
+            page.goto(search_url, wait_until="domcontentloaded", timeout=45000)
             page.wait_for_timeout(2500)
         except Exception as e:
-            log_error(f"Помилка завантаження сторінки OLX: {e}")
+            log_error(f"Помилка завантаження сторінки OLX ({search_url}): {e}")
             browser.close()
             return listings
 
@@ -136,8 +206,8 @@ def fetch_listings():
 
     cards = soup.find_all("div", attrs={"data-testid": "l-card"})
     if not cards:
-        log_error("Не знайдено жодної картки оголошення - можливо, змінилась розмітка сайту або показалась капча/блокування")
-        snapshot_path = os.path.join(SCRIPT_DIR, "last_failed_page.html")
+        log_error(f"Не знайдено жодної картки оголошення ({debug_tag}) - можливо, змінилась розмітка сайту або показалась капча/блокування")
+        snapshot_path = os.path.join(SCRIPT_DIR, f"last_failed_page{('_' + debug_tag) if debug_tag else ''}.html")
         try:
             with open(snapshot_path, "w", encoding="utf-8") as f:
                 f.write(html)
@@ -147,7 +217,7 @@ def fetch_listings():
 
     for idx, card in enumerate(cards):
         if os.environ.get("OLX_DEBUG") and idx < 3:
-            debug_path = os.path.join(SCRIPT_DIR, f"debug_card_{idx}.html")
+            debug_path = os.path.join(SCRIPT_DIR, f"debug_card_{debug_tag}_{idx}.html")
             with open(debug_path, "w", encoding="utf-8") as f:
                 f.write(card.prettify())
             print(f"[DEBUG] Збережено картку {idx} у {debug_path}")
@@ -171,6 +241,17 @@ def fetch_listings():
         price_tag = card.find("p", attrs={"data-testid": "ad-price"})
         price = price_tag.get_text(strip=True) if price_tag else "Ціна не вказана"
 
+        # Локація/район - OLX зазвичай виводить її в форматі "Місто, Район - Дата".
+        # Якщо розмітка колись зміниться, фільтр районів просто не спрацює (не впаде),
+        # перевірте debug_card_*.html (запуск з OLX_DEBUG=1) щоб знайти новий селектор.
+        location_tag = card.find(attrs={"data-testid": "location-date"})
+        location = location_tag.get_text(strip=True) if location_tag else ""
+
+        # Кількість кімнат OLX показує то в заголовку ("1-кімнатна квартира"),
+        # то окремим рядком параметрів під ним - тому шукаємо по всьому тексту картки.
+        card_text = card.get_text(" ", strip=True)
+        room_count = extract_room_count(card_text)
+
         listing_id = extract_listing_id(full_url)
 
         listings.append({
@@ -178,44 +259,63 @@ def fetch_listings():
             "title": title,
             "price": price,
             "url": full_url,
+            "location": location,
+            "rooms": room_count,
         })
 
     return listings
 
 
-def send_notification(item, test_mode=False):
+def listing_excluded(item, exclude_keywords):
+    """Перевіряє, чи оголошення містить одне зі слів-винятків (район тощо)
+    у назві або локації - без урахування регістру."""
+    if not exclude_keywords:
+        return False
+    haystack = f"{item.get('title', '')} {item.get('location', '')}".lower()
+    for keyword in exclude_keywords:
+        if keyword.strip().lower() in haystack:
+            return True
+    return False
+
+
+def listing_matches_rooms(item, profile):
+    """Перевіряє кількість кімнат проти фільтра профілю (напр. лише
+    1-кімнатні). Якщо rooms не задано в профілі - фільтр вимкнено."""
+    rooms_filter = profile.get("rooms")
+    if not rooms_filter:
+        return True
+    room_count = item.get("rooms")
+    if room_count is None:
+        return profile.get("rooms_include_undetermined", False)
+    return room_count in rooms_filter
+
+
+def send_notification(item, chat_ids, test_mode=False):
     prefix = "🧪 [ТЕСТ] " if test_mode else ""
+    location_line = f"📍 {item['location']}\n" if item.get("location") else ""
     text = (
         f"{prefix}🏠 <b>{item['title']}</b>\n"
+        f"{location_line}"
         f"💰 {item['price']}\n"
         f"🔗 {item['url']}"
     )
-    for chat_id in TELEGRAM_CHAT_IDS:
+    for chat_id in chat_ids:
         send_telegram_message(text, chat_id)
 
 
-def run_once(test_mode=False):
-    start_time = datetime.now()
-    print(f"=== Початок перевірки: {start_time.strftime('%Y-%m-%d %H:%M:%S')} ===")
+def run_profile(profile, test_mode=False):
+    label = profile.get("label", profile["id"])
+    search_url = profile.get("search_url")
+    chat_ids = get_profile_chat_ids(profile)
+    exclude_keywords = profile.get("exclude_keywords", [])
 
-    if not test_mode and not is_within_active_hours():
-        kyiv_now = datetime.now(ACTIVE_HOURS_TZ)
-        print(f"Зараз {kyiv_now.strftime('%H:%M')} за Києвом - поза робочими годинами "
-              f"({ACTIVE_HOUR_START}:00-{ACTIVE_HOUR_END}:00), перевірку пропускаю.")
-        print("=== Кінець перевірки (пропущено, нічний час) ===\n")
+    if not search_url or not chat_ids:
+        print(f"--- Профіль '{label}': пропущено (немає search_url або отримувачів) ---")
         return
 
-    try:
-        _run_once_inner(test_mode=test_mode)
-    finally:
-        finish_time = datetime.now()
-        duration = (finish_time - start_time).total_seconds()
-        print(f"=== Кінець перевірки: {finish_time.strftime('%Y-%m-%d %H:%M:%S')} (тривалість {duration:.1f} сек) ===\n")
-
-
-def _run_once_inner(test_mode=False):
-    seen_ids = load_seen_ids()
-    listings = fetch_listings()
+    print(f"--- Профіль: {label} ---")
+    seen_ids = load_seen_ids(profile)
+    listings = fetch_listings(search_url, debug_tag=profile["id"])
 
     if not listings:
         print("Оголошень не знайдено (або помилка) - перевірте olx_monitor_error.log")
@@ -223,9 +323,21 @@ def _run_once_inner(test_mode=False):
 
     print(f"Знайдено оголошень на сторінці: {len(listings)}")
 
+    # Виключаємо райони/слова, задані для цього профілю (напр. небажані райони)
+    before = len(listings)
+    listings = [item for item in listings if not listing_excluded(item, exclude_keywords)]
+    excluded_count = before - len(listings)
+    if excluded_count:
+        print(f"Виключено за фільтром районів: {excluded_count}")
+
+    # Фільтр за кількістю кімнат (напр. лише 1-кімнатні)
+    before_rooms = len(listings)
+    listings = [item for item in listings if listing_matches_rooms(item, profile)]
+    rooms_excluded_count = before_rooms - len(listings)
+    if rooms_excluded_count:
+        print(f"Виключено за фільтром кімнат: {rooms_excluded_count}")
+
     if test_mode:
-        # Штучно "забуваємо" останні 2 оголошення зі списку знайдених,
-        # щоб перевірити, чи справді приходять сповіщення
         test_targets = listings[:2]
         for item in test_targets:
             seen_ids.discard(item["id"])
@@ -234,14 +346,12 @@ def _run_once_inner(test_mode=False):
         for item in listings:
             seen_ids.add(item["id"])
 
-        new_listings = test_targets
-
-        if new_listings:
-            for item in new_listings:
-                send_notification(item, test_mode=True)
-            print(f"[ТЕСТ] Надіслано {len(new_listings)} тестових сповіщень. Перевірте Telegram.")
+        if test_targets:
+            for item in test_targets:
+                send_notification(item, chat_ids, test_mode=True)
+            print(f"[ТЕСТ] Надіслано {len(test_targets)} тестових сповіщень. Перевірте Telegram.")
         else:
-            print("[ТЕСТ] Немає оголошень для тесту (список порожній).")
+            print("[ТЕСТ] Немає оголошень для тесту (список порожній після фільтрів).")
 
         # у тестовому режимі НЕ зберігаємо зміни в файл - щоб не зламати
         # реальну базу для наступного звичайного запуску
@@ -253,7 +363,7 @@ def _run_once_inner(test_mode=False):
 
     for item in listings:
         seen_ids.add(item["id"])
-    save_seen_ids(seen_ids)
+    save_seen_ids(profile, seen_ids)
 
     if is_first_run:
         print(f"Перший запуск: збережено {len(seen_ids)} оголошень як базу, повідомлення не надсилаю.")
@@ -262,26 +372,51 @@ def _run_once_inner(test_mode=False):
     if new_listings:
         print(f"Знайдено нових оголошень: {len(new_listings)}")
         for item in new_listings:
-            send_notification(item, test_mode=False)
+            send_notification(item, chat_ids, test_mode=False)
     else:
         print("Нових оголошень немає.")
 
 
-def main(test_mode=False, loop=False):
+def run_once(profiles, test_mode=False, only_profile_id=None):
+    start_time = datetime.now()
+    print(f"=== Початок перевірки: {start_time.strftime('%Y-%m-%d %H:%M:%S')} ===")
+
+    if not test_mode and not is_within_active_hours():
+        kyiv_now = datetime.now(ACTIVE_HOURS_TZ)
+        print(f"Зараз {kyiv_now.strftime('%H:%M')} за Києвом - поза робочими годинами "
+              f"({ACTIVE_HOUR_START}:00-{ACTIVE_HOUR_END}:00), перевірку пропускаю.")
+        print("=== Кінець перевірки (пропущено, нічний час) ===\n")
+        return
+
+    try:
+        for profile in profiles:
+            if only_profile_id and profile["id"] != only_profile_id:
+                continue
+            try:
+                run_profile(profile, test_mode=test_mode)
+            except Exception as e:
+                log_error(f"Неочікувана помилка в профілі '{profile['id']}': {e}")
+    finally:
+        finish_time = datetime.now()
+        duration = (finish_time - start_time).total_seconds()
+        print(f"=== Кінець перевірки: {finish_time.strftime('%Y-%m-%d %H:%M:%S')} (тривалість {duration:.1f} сек) ===\n")
+
+
+def main(profiles, test_mode=False, loop=False, only_profile_id=None):
     if test_mode:
         # тестовий режим завжди одноразовий, цикл тут не потрібен
-        run_once(test_mode=True)
+        run_once(profiles, test_mode=True, only_profile_id=only_profile_id)
         return
 
     if not loop:
-        run_once(test_mode=False)
+        run_once(profiles, test_mode=False, only_profile_id=only_profile_id)
         return
 
     print(f"Запускаю моніторинг у режимі циклу: перевірка кожні {CHECK_INTERVAL_MIN_SECONDS}-{CHECK_INTERVAL_MAX_SECONDS} сек (випадково). Зупинити - Ctrl+C.")
     while True:
         start = time.time()
         try:
-            run_once(test_mode=False)
+            run_once(profiles, test_mode=False, only_profile_id=only_profile_id)
         except Exception as e:
             log_error(f"Неочікувана помилка під час перевірки: {e}")
 
@@ -294,12 +429,14 @@ def main(test_mode=False, loop=False):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="OLX моніторинг нових оголошень")
-    parser.add_argument("--test", action="store_true", help="Тестовий режим: штучно забуває 2 оголошення і шле про них сповіщення, не чіпаючи реальну базу")
+    parser = argparse.ArgumentParser(description="OLX моніторинг нових оголошень (декілька профілів пошуку)")
+    parser.add_argument("--test", action="store_true", help="Тестовий режим: штучно забуває до 2 оголошень (після фільтрів) і шле про них сповіщення, не чіпаючи реальну базу")
     parser.add_argument("--loop", action="store_true", help="Запустити в нескінченному циклі з перевіркою кожні CHECK_INTERVAL_SECONDS секунд (для локального/VPS запуску; для GitHub Actions НЕ використовувати - там одноразовий запуск за розкладом)")
+    parser.add_argument("--profile", help="Запустити лише один профіль за його id з profiles.json (за замовчуванням - всі профілі)")
     args = parser.parse_args()
 
-    check_config()
+    profiles = load_profiles()
+    check_config(profiles)
 
     # Захист від накопичення запусків: якщо попередній запуск (наприклад,
     # через cron) ще не завершився - новий одразу виходить, а не чекає
@@ -317,9 +454,9 @@ if __name__ == "__main__":
             f.write(str(os.getpid()))
 
         try:
-            main(test_mode=args.test, loop=args.loop)
+            main(profiles, test_mode=args.test, loop=args.loop, only_profile_id=args.profile)
         finally:
             if os.path.exists(LOCK_FILE):
                 os.remove(LOCK_FILE)
     else:
-        main(test_mode=args.test, loop=args.loop)
+        main(profiles, test_mode=args.test, loop=args.loop, only_profile_id=args.profile)
