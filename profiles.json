@@ -1,0 +1,11 @@
+[
+  {
+    "id": "friends",
+    "label": "Друзі — Полтава, 1-кімнатна, до 10000 грн, без Брілок і Левади",
+    "search_url": "https://www.olx.ua/uk/nedvizhimost/kvartiry/dolgosrochnaya-arenda-kvartir/poltava/?currency=UAH&search%5Border%5D=created_at:desc&search%5Bfilter_float_price:to%5D=10000&search%5Bfilter_enum_rooms%5D%5B0%5D=one",
+    "exclude_keywords": ["Брілки", "Левада"],
+    "rooms": [1],
+    "rooms_include_undetermined": false,
+    "chat_ids_env": "CHAT_IDS_FRIENDS"
+  }
+]
