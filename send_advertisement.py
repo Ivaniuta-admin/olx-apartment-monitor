@@ -19,6 +19,16 @@ PROFILES_FILE = os.path.join(SCRIPT_DIR, "profiles.json")
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
 
+# Куди зберігати базу побачених оголошень. На Railway задайте DATA_DIR=/data
+# (змонтований Volume), щоб база не губилася при перезапусках.
+DATA_DIR = os.environ.get("DATA_DIR") or SCRIPT_DIR
+os.makedirs(DATA_DIR, exist_ok=True)
+
+# Куди слати службові сповіщення про збої (через кому). Необов'язково.
+ADMIN_CHAT_IDS = [c.strip() for c in os.environ.get("ADMIN_CHAT_IDS", "").split(",") if c.strip()]
+FAIL_ALERT_THRESHOLD = 3   # скільки перевірок поспіль без оголошень = збій
+_fail_counts = {}
+
 CHECK_INTERVAL_MIN_SECONDS = 60   # мінімальний інтервал між перевірками (1 хв) - для --loop
 CHECK_INTERVAL_MAX_SECONDS = 180  # максимальний інтервал між перевірками (3 хв) - для --loop
 
@@ -81,7 +91,7 @@ def get_profile_chat_ids(profile):
 
 
 def seen_file_for(profile):
-    return os.path.join(SCRIPT_DIR, f"seen_ids_{profile['id']}.json")
+    return os.path.join(DATA_DIR, f"seen_ids_{profile['id']}.json")
 
 
 def check_config(profiles):
@@ -319,7 +329,20 @@ def run_profile(profile, test_mode=False):
 
     if not listings:
         print("Оголошень не знайдено (або помилка) - перевірте olx_monitor_error.log")
+        if not test_mode:
+            n = _fail_counts.get(profile["id"], 0) + 1
+            _fail_counts[profile["id"]] = n
+            if n == FAIL_ALERT_THRESHOLD:
+                for admin in ADMIN_CHAT_IDS:
+                    send_telegram_message(
+                        f"⚠️ OLX-монітор: {n} перевірки поспіль без оголошень (профіль «{label}»). "
+                        "Можливо, OLX заблокував запити або змінилась розмітка сайту.", admin)
         return
+
+    if _fail_counts.get(profile["id"], 0) >= FAIL_ALERT_THRESHOLD:
+        for admin in ADMIN_CHAT_IDS:
+            send_telegram_message(f"✅ OLX-монітор знову працює (профіль «{label}»).", admin)
+    _fail_counts[profile["id"]] = 0
 
     print(f"Знайдено оголошень на сторінці: {len(listings)}")
 
@@ -411,6 +434,10 @@ def main(profiles, test_mode=False, loop=False, only_profile_id=None):
     if not loop:
         run_once(profiles, test_mode=False, only_profile_id=only_profile_id)
         return
+
+    if os.environ.get("SEND_TEST_ON_START") == "1":
+        print("SEND_TEST_ON_START=1: надсилаю тестові сповіщення один раз на старті.")
+        run_once(profiles, test_mode=True, only_profile_id=only_profile_id)
 
     print(f"Запускаю моніторинг у режимі циклу: перевірка кожні {CHECK_INTERVAL_MIN_SECONDS}-{CHECK_INTERVAL_MAX_SECONDS} сек (випадково). Зупинити - Ctrl+C.")
     while True:
