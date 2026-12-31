@@ -155,19 +155,24 @@ def extract_listing_id(url):
 def extract_room_count(card_text):
     """Визначає кількість кімнат з усього тексту картки оголошення
     (назва + параметри), бо OLX показує її то в заголовку, то окремим
-    рядком параметрів. Повертає int або None, якщо не вдалось визначити."""
+    рядком параметрів. Розуміє і короткі форми: "1к", "1-к комнатную",
+    "1ки", "1 кім кв", "2-х кімнатна". Повертає int або None."""
     text = card_text.lower()
 
     if re.search(r"студ", text):
         return 1
-    if re.search(r"одно\s*-?\s*(?:кімн|комн)", text):
+    if re.search(r"одно\s*-?\s*(?:кімн|комн|к\b)|однушк|однокім|однокомн", text):
         return 1
-    if re.search(r"дво\s*-?\s*(?:кімн|комн)", text):
+    if re.search(r"(?:дво|двух|двох)\s*-?\s*(?:кімн|комн|к\b)|двушк", text):
         return 2
-    if re.search(r"три\s*-?\s*(?:кімн|комн)", text):
+    if re.search(r"(?:три|трьох|трех|трёх)\s*-?\s*(?:кімн|комн|к\b)|трешк", text):
         return 3
 
-    match = re.search(r"(\d+)\s*-?\s*(?:кімн|комн)", text)
+    match = re.search(
+        r"(?<!\d)(\d)\s*[-–]?\s*(?:х|ти|ох)?\s*[-–]?\s*"
+        r"(?:кімн|комн|кім\b|ком\b|к\b|ки\b|ку\b|ка\b|кв\b)",
+        text,
+    )
     if match:
         return int(match.group(1))
 
