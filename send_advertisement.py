@@ -4,6 +4,7 @@ import re
 import argparse
 import time
 import random
+import html
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from bs4 import BeautifulSoup
@@ -425,6 +426,116 @@ def run_profile(profile, test_mode=False):
         print("Нових оголошень немає.")
 
 
+# ==== Telegram-канали (публічні, через t.me/s/<назва>) ====
+CHANNEL_FIRST_RUN_HOURS = 24  # при першому підключенні каналу шлемо лише пости за останні N годин
+
+
+def parse_channel_price(text):
+    """Шукає ціну у пості: '10000грн', '12999 грн', '16000+комунальні', '10 000 грн'."""
+    t = re.sub(r"(?<=\d)[ \u00a0](?=\d{3}(?!\d))", "", text)
+    match = re.search(r"(?<!\d)(\d{4,6})(?!\d)\s*(?:грн|₴|uah|\+)", t, re.I)
+    return int(match.group(1)) if match else None
+
+
+def channel_room_count(text):
+    """Кімнати у пості каналу: '1 к4/9', '1к', '1️⃣ - КІМНАТНА', '2-х кімнатна'."""
+    t = text.replace("\ufe0f", "").replace("\u20e3", "")
+    count = extract_room_count(t)
+    if count is not None:
+        return count
+    match = re.search(r"(?<!\d)(\d)\s*к(?![а-яіїєґa-z])", t.lower())
+    return int(match.group(1)) if match else None
+
+
+def fetch_channel_posts(channel):
+    """Повертає (назва_каналу, [пости]) з публічної веб-версії каналу."""
+    response = requests.get(
+        f"https://t.me/s/{channel}",
+        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+                 "Accept-Language": "uk-UA,uk;q=0.9"},
+        timeout=20,
+    )
+    response.raise_for_status()
+    soup = BeautifulSoup(response.text, "html.parser")
+    title_tag = soup.select_one(".tgme_channel_info_header_title")
+    title = title_tag.get_text(strip=True) if title_tag else channel
+    posts = []
+    for msg in soup.select(".tgme_widget_message[data-post]"):
+        text_tag = msg.select_one(".tgme_widget_message_text")
+        if not text_tag:
+            continue
+        time_tag = msg.select_one("time[datetime]")
+        posts.append({
+            "id": msg["data-post"],
+            "text": text_tag.get_text("\n", strip=True),
+            "time": time_tag["datetime"] if time_tag else None,
+        })
+    return title, posts
+
+
+def channel_post_matches(post, profile):
+    text = post["text"]
+    if any(kw.lower() in text.lower() for kw in profile.get("exclude_keywords", [])):
+        return False
+    rooms_filter = profile.get("rooms")
+    if rooms_filter:
+        count = channel_room_count(text)
+        if count is None:
+            if not profile.get("rooms_include_undetermined", False):
+                return False
+        elif count not in rooms_filter:
+            return False
+    max_price = profile.get("max_price")
+    price = parse_channel_price(text)
+    if max_price and price and price > max_price:
+        return False
+    return True
+
+
+def run_channels(profile):
+    channels = profile.get("telegram_channels") or []
+    chat_ids = get_profile_chat_ids(profile)
+    if not channels or not chat_ids:
+        return
+    seen_path = os.path.join(DATA_DIR, f"seen_tg_{profile['id']}.json")
+    seen = set()
+    if os.path.exists(seen_path):
+        with open(seen_path, "r", encoding="utf-8") as f:
+            seen = set(json.load(f))
+
+    for channel in channels:
+        try:
+            title, posts = fetch_channel_posts(channel)
+        except Exception as e:
+            log_error(f"Не вдалося прочитати канал {channel}: {e}")
+            continue
+        first_time = not any(pid.startswith(channel + "/") for pid in seen)
+        to_send = []
+        for post in posts:
+            if post["id"] in seen:
+                continue
+            seen.add(post["id"])
+            if first_time:
+                # перше підключення: надсилаємо лише свіжі пости, решту - у базу
+                try:
+                    age_h = (datetime.now(ZoneInfo("UTC")) - datetime.fromisoformat(post["time"])).total_seconds() / 3600
+                except Exception:
+                    age_h = 9999
+                if age_h > CHANNEL_FIRST_RUN_HOURS:
+                    continue
+            if channel_post_matches(post, profile):
+                to_send.append(post)
+        print(f"Канал {channel}: постів {len(posts)}, до відправки {len(to_send)}")
+        for post in to_send:
+            body = html.escape(post["text"][:700])
+            message = f"📢 <b>{html.escape(title)}</b>\n{body}\n🔗 https://t.me/{post['id']}"
+            for chat_id in chat_ids:
+                send_telegram_message(message, chat_id)
+
+    with open(seen_path, "w", encoding="utf-8") as f:
+        json.dump(list(seen), f)
+
+
 def run_once(profiles, test_mode=False, only_profile_id=None):
     start_time = datetime.now()
     print(f"=== Початок перевірки: {start_time.strftime('%Y-%m-%d %H:%M:%S')} ===")
@@ -444,6 +555,11 @@ def run_once(profiles, test_mode=False, only_profile_id=None):
                 run_profile(profile, test_mode=test_mode)
             except Exception as e:
                 log_error(f"Неочікувана помилка в профілі '{profile['id']}': {e}")
+            if not test_mode:
+                try:
+                    run_channels(profile)
+                except Exception as e:
+                    log_error(f"Неочікувана помилка в каналах профілю '{profile['id']}': {e}")
     finally:
         finish_time = datetime.now()
         duration = (finish_time - start_time).total_seconds()
