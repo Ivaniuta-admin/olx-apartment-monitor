@@ -5,7 +5,7 @@
     "search_url": "https://www.olx.ua/uk/nedvizhimost/kvartiry/dolgosrochnaya-arenda-kvartir/poltava/?currency=UAH&search%5Border%5D=created_at:desc&search%5Bfilter_float_price:to%5D=10000",
     "exclude_keywords": ["Бріл", "Брил", "Браїл", "Браіл", "Левад"],
     "rooms": [1],
-    "rooms_include_undetermined": false,
+    "rooms_include_undetermined": true,
     "chat_ids_env": "CHAT_IDS_FRIENDS"
   }
 ]
