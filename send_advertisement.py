@@ -389,6 +389,26 @@ def run_profile(profile, test_mode=False):
     is_first_run = len(seen_ids) == 0
     new_listings = [item for item in listings if item["id"] not in seen_ids]
 
+    # Разовий добір: оголошення за сьогодні (30.12.2026), що не надійшли раніше
+    # через неточний фільтр кімнат. Спрацьовує один раз (позначка в DATA_DIR).
+    catchup_marker = os.path.join(DATA_DIR, f"catchup_20261230_{profile['id']}.done")
+    if not is_first_run and not os.path.exists(catchup_marker):
+        already = {item["id"] for item in new_listings}
+        extra = [
+            item for item in listings
+            if item["id"] not in already
+            and "30 грудня 2026" in item.get("location", "")
+            and not item["title"].lower().startswith("огнівка")
+        ]
+        extra.reverse()
+        for item in extra:
+            item["title"] = "🕓 (раніше не надійшло) " + item["title"]
+        new_listings = extra + new_listings
+        with open(catchup_marker, "w", encoding="utf-8") as f:
+            f.write("done")
+        print(f"Разовий добір за сьогодні: {len(extra)} оголошень.")
+
+
     for item in listings:
         seen_ids.add(item["id"])
     save_seen_ids(profile, seen_ids)
