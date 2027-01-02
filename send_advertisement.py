@@ -600,10 +600,15 @@ def remember_sig(price_text, area):
 def fetch_ria_items():
     """DOM.RIA: перші 2 сторінки довгострокової оренди в Полтаві."""
     items = []
-    for page in (1, 2):
-        url = "https://dom.ria.com/uk/arenda-kvartir/poltava/" + ("" if page == 1 else f"?page={page}")
-        response = requests.get(url, headers=SITE_HEADERS, timeout=25)
-        response.raise_for_status()
+    seen_ids = set()
+    last_error = None
+    for path in ("poltava-1k/", "poltava/"):
+        try:
+            response = requests.get("https://dom.ria.com/uk/arenda-kvartir/" + path, headers=SITE_HEADERS, timeout=25)
+            response.raise_for_status()
+        except Exception as e:
+            last_error = e
+            continue
         soup = BeautifulSoup(response.text, "html.parser")
         for sec in soup.select("section.realty-item"):
             link = sec.select_one("a.realty-link")
@@ -611,8 +616,9 @@ def fetch_ria_items():
                 continue
             href = link.get("href", "")
             match = re.search(r"-(\d+)\.html", href)
-            if not match:
+            if not match or match.group(1) in seen_ids:
                 continue
+            seen_ids.add(match.group(1))
             text = _norm(sec.get_text(" "))
             price_tag = sec.select_one('[data-tm="realty-full-price"]')
             price = _norm(price_tag.get_text()) if price_tag else ""
@@ -633,6 +639,8 @@ def fetch_ria_items():
                 "source": "DOM.RIA",
                 "ago": "",
             })
+    if not items and last_error:
+        raise last_error
     return items
 
 
