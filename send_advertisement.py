@@ -428,6 +428,8 @@ def run_profile(profile, test_mode=False):
         print(f"Знайдено нових оголошень: {len(new_listings)}")
         for item in new_listings:
             send_notification(item, chat_ids, test_mode=False)
+        for item in new_listings:
+            remember_sig(item.get("price"), item.get("area"))
         stat_add("olx_sent", len(new_listings))
     else:
         print("Нових оголошень немає.")
@@ -544,6 +546,228 @@ def run_channels(profile):
         json.dump(list(seen), f)
 
 
+# ==== Інші сайти оголошень (DOM.RIA, Rieltor.ua) ====
+SITE_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+    "Accept-Language": "uk-UA,uk;q=0.9",
+}
+SITE_FAIL_ALERT = 6  # скільки перевірок поспіль сайт має не відповідати, щоб сповістити адміна
+_site_fail = {}
+SIG_FILE = os.path.join(DATA_DIR, "seen_sig.json")
+
+
+def _norm(text):
+    return re.sub(r"\s+", " ", text or "").strip()
+
+
+def _price_num(price_text):
+    """Число з ціни, лише якщо ціна в гривнях."""
+    if "грн" not in (price_text or ""):
+        return None
+    digits = re.sub(r"\D", "", price_text.split("грн")[0])
+    return int(digits) if digits else None
+
+
+def _sig(price_text, area):
+    """Відбиток оголошення (ціна + площа) для відсіювання дублів між сайтами."""
+    digits = re.sub(r"\D", "", (price_text or "").split("грн")[0])
+    try:
+        area_num = f"{float(str(area).replace(',', '.')):.0f}"
+    except (TypeError, ValueError):
+        return None
+    return f"{digits}|{area_num}" if digits else None
+
+
+def _load_sigs():
+    try:
+        with open(SIG_FILE, "r", encoding="utf-8") as f:
+            return set(json.load(f))
+    except Exception:
+        return set()
+
+
+def remember_sig(price_text, area):
+    sig = _sig(price_text, area)
+    if not sig:
+        return
+    sigs = _load_sigs()
+    if sig not in sigs:
+        sigs.add(sig)
+        with open(SIG_FILE, "w", encoding="utf-8") as f:
+            json.dump(list(sigs)[-2000:], f)
+
+
+def fetch_ria_items():
+    """DOM.RIA: перші 2 сторінки довгострокової оренди в Полтаві."""
+    items = []
+    for page in (1, 2):
+        url = "https://dom.ria.com/uk/arenda-kvartir/poltava/" + ("" if page == 1 else f"?page={page}")
+        response = requests.get(url, headers=SITE_HEADERS, timeout=25)
+        response.raise_for_status()
+        soup = BeautifulSoup(response.text, "html.parser")
+        for sec in soup.select("section.realty-item"):
+            link = sec.select_one("a.realty-link")
+            if not link:
+                continue
+            href = link.get("href", "")
+            match = re.search(r"-(\d+)\.html", href)
+            if not match:
+                continue
+            text = _norm(sec.get_text(" "))
+            price_tag = sec.select_one('[data-tm="realty-full-price"]')
+            price = _norm(price_tag.get_text()) if price_tag else ""
+            districts = [_norm(a.get_text()) for a in sec.select('a[data-level="area"]')]
+            rooms_match = re.search(r"(\d+)\s*кімнат", text)
+            area_match = re.search(r"(\d+(?:[.,]\d+)?)\s*м²", text)
+            rooms = int(rooms_match.group(1)) if rooms_match else (1 if "студ" in text.lower() else None)
+            items.append({
+                "id": "ria_" + match.group(1),
+                "title": _norm(link.get_text()) or "Квартира",
+                "location": ", ".join(districts),
+                "price": price,
+                "price_num": _price_num(price),
+                "url": "https://dom.ria.com" + href if href.startswith("/") else href,
+                "rooms": rooms,
+                "area": area_match.group(1) if area_match else None,
+                "text": text,
+                "source": "DOM.RIA",
+                "ago": "",
+            })
+    return items
+
+
+def fetch_rieltor_items():
+    """Rieltor.ua: найновіші оголошення оренди в Полтаві."""
+    response = requests.get("https://rieltor.ua/poltava/flats-rent/?sort=bycreated", headers=SITE_HEADERS, timeout=25)
+    response.raise_for_status()
+    soup = BeautifulSoup(response.text, "html.parser")
+    items = []
+    for card in soup.select("div.catalog-card"):
+        link = card.select_one('a[href*="/flats-rent/view/"]')
+        if not link:
+            continue
+        match = re.search(r"view/(\d+)", link.get("href", ""))
+        if not match:
+            continue
+
+        def part(selector):
+            tag = card.select_one(selector)
+            return _norm(tag.get_text(" ")) if tag else ""
+
+        price = part(".catalog-card-price-title")
+        address = part(".catalog-card-address")
+        region = part(".catalog-card-region").replace(" ,", ",")
+        chips = " ".join(_norm(c.get_text()) for c in card.select(".catalog-card-chip"))
+        details = part(".catalog-card-details")
+        description = part(".catalog-card-description")
+        rooms_match = re.search(r"(\d+)\s*кімнат", details)
+        area_match = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:/[^м]*)?м²", details)
+        href = link.get("href", "")
+        items.append({
+            "id": "rieltor_" + match.group(1),
+            "title": address or "Квартира",
+            "location": _norm(f"{region} {chips}"),
+            "price": price.replace("/міс", "").strip(),
+            "price_num": _price_num(price),
+            "url": href if href.startswith("http") else "https://rieltor.ua" + href,
+            "rooms": int(rooms_match.group(1)) if rooms_match else (1 if "студ" in (details + description).lower() else None),
+            "area": area_match.group(1) if area_match else None,
+            "text": _norm(f"{details} {description}"),
+            "source": "Rieltor.ua",
+            "ago": part(".catalog-card-update"),
+        })
+    return items
+
+
+SITE_FETCHERS = {"ria": fetch_ria_items, "rieltor": fetch_rieltor_items}
+
+
+def site_item_matches(item, profile):
+    haystack = " ".join([item["title"], item["location"], item.get("text", "")]).lower()
+    if any(kw.lower() in haystack for kw in profile.get("exclude_keywords", [])):
+        return False
+    rooms_filter = profile.get("rooms")
+    if rooms_filter:
+        rooms = item.get("rooms")
+        if rooms is None:
+            if not profile.get("rooms_include_undetermined", False):
+                return False
+        elif rooms not in rooms_filter:
+            return False
+    max_price = profile.get("max_price")
+    if max_price and item.get("price_num") and item["price_num"] > max_price:
+        return False
+    return True
+
+
+def run_sites(profile):
+    sites = profile.get("sites") or []
+    chat_ids = get_profile_chat_ids(profile)
+    if not sites or not chat_ids:
+        return
+    seen_path = os.path.join(DATA_DIR, f"seen_sites_{profile['id']}.json")
+    seen = set()
+    if os.path.exists(seen_path):
+        with open(seen_path, "r", encoding="utf-8") as f:
+            seen = set(json.load(f))
+    sigs = _load_sigs()
+
+    for site in sites:
+        fetcher = SITE_FETCHERS.get(site)
+        if not fetcher:
+            continue
+        try:
+            items = fetcher()
+            if not items:
+                raise RuntimeError("порожня відповідь (можливо, змінилась розмітка або блокування)")
+            _site_fail[site] = 0
+        except Exception as e:
+            log_error(f"Сайт {site}: не вдалося отримати оголошення: {e}")
+            n = _site_fail.get(site, 0) + 1
+            _site_fail[site] = n
+            if n == SITE_FAIL_ALERT:
+                for admin in ADMIN_CHAT_IDS:
+                    send_telegram_message(f"⚠️ OLX-монітор: сайт {site} не відповідає {n} перевірок поспіль.", admin)
+            continue
+
+        first_time = not any(i.startswith(site + "_") for i in seen)
+        to_send = []
+        for item in items:
+            if item["id"] in seen:
+                continue
+            seen.add(item["id"])
+            if first_time and item.get("ago") and not re.search(r"сьогодні|вчора|хв|год|(?<!\d)[1-3]\s*дн", item["ago"]):
+                continue  # перше підключення: старіші за 3 дні не шлемо
+            if not site_item_matches(item, profile):
+                continue
+            sig = _sig(item["price"], item.get("area"))
+            if sig and sig in sigs:
+                continue  # така сама квартира (ціна+площа) вже надсилалась з іншого джерела
+            if sig:
+                sigs.add(sig)
+            to_send.append(item)
+        print(f"Сайт {site}: оголошень {len(items)}, до відправки {len(to_send)}")
+
+        for item in reversed(to_send):
+            area_part = f" · 📐 {item['area']} м²" if item.get("area") else ""
+            rooms_part = f" · {item['rooms']}-кімн." if item.get("rooms") else ""
+            message = (
+                f"🏠 <b>{html.escape(item['title'])}</b>\n"
+                f"📍 {html.escape(item['location'])}\n"
+                f"💰 {html.escape(item['price'])}{area_part}{rooms_part}\n"
+                f"🌐 {item['source']}\n"
+                f"🔗 {item['url']}"
+            )
+            for chat_id in chat_ids:
+                send_telegram_message(message, chat_id)
+            stat_add("site_sent")
+
+    with open(seen_path, "w", encoding="utf-8") as f:
+        json.dump(list(seen), f)
+    with open(SIG_FILE, "w", encoding="utf-8") as f:
+        json.dump(list(sigs)[-2000:], f)
+
+
 STATS_FILE = os.path.join(DATA_DIR, "stats.json")
 DIGEST_HOUR = 21  # о котрій (за Києвом) надсилати щоденний звіт адміну
 
@@ -585,7 +809,8 @@ def maybe_send_daily_digest():
     text = (
         "📊 OLX-монітор працює.\n"
         f"За сьогодні: перевірок {data.get('checks', 0)}, "
-        f"надіслано з OLX {data.get('olx_sent', 0)}, з каналів {data.get('chan_sent', 0)}."
+        f"надіслано з OLX {data.get('olx_sent', 0)}, з каналів {data.get('chan_sent', 0)}, "
+        f"з інших сайтів {data.get('site_sent', 0)}."
     )
     for admin in ADMIN_CHAT_IDS:
         send_telegram_message(text, admin)
@@ -633,6 +858,10 @@ def run_once(profiles, test_mode=False, only_profile_id=None):
                     run_channels(profile)
                 except Exception as e:
                     log_error(f"Неочікувана помилка в каналах профілю '{profile['id']}': {e}")
+                try:
+                    run_sites(profile)
+                except Exception as e:
+                    log_error(f"Неочікувана помилка в сайтах профілю '{profile['id']}': {e}")
         try:
             maybe_send_daily_digest()
         except Exception as e:
