@@ -611,7 +611,8 @@ def fetch_ria_items():
             continue
         soup = BeautifulSoup(response.text, "html.parser")
         for sec in soup.select("section.realty-item"):
-            link = sec.select_one("a.realty-link")
+            links = sec.select("a.realty-link")
+            link = next((a for a in links if _norm(a.get_text())), links[0] if links else None)
             if not link:
                 continue
             href = link.get("href", "")
@@ -628,7 +629,7 @@ def fetch_ria_items():
             rooms = int(rooms_match.group(1)) if rooms_match else (1 if "студ" in text.lower() else None)
             items.append({
                 "id": "ria_" + match.group(1),
-                "title": _norm(link.get_text()) or "Квартира",
+                "title": _norm(link.get_text()) or _norm(link.get("title", "")) or "Квартира",
                 "location": ", ".join(districts),
                 "price": price,
                 "price_num": _price_num(price),
