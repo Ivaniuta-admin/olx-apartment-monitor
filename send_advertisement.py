@@ -5,6 +5,7 @@ import argparse
 import time
 import random
 import html
+import threading
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from bs4 import BeautifulSoup
@@ -198,6 +199,7 @@ def fetch_listings(search_url, debug_tag=""):
             },
         )
         page = context.new_page()
+        page.set_default_timeout(30000)
 
         try:
             page.goto(search_url, wait_until="domcontentloaded", timeout=45000)
@@ -536,6 +538,21 @@ def run_channels(profile):
         json.dump(list(seen), f)
 
 
+RUN_WATCHDOG_SECONDS = 420  # якщо одна перевірка триває довше - вважаємо, що вона зависла
+
+
+def _watchdog_kill():
+    """Сторож: перевірка зависла (напр. браузер не відповідає). Сповіщаємо адміна
+    і завершуємо процес - Railway автоматично перезапустить контейнер."""
+    print("WATCHDOG: перевірка зависла - перезапускаю процес", flush=True)
+    for admin in ADMIN_CHAT_IDS:
+        try:
+            send_telegram_message("⚠️ OLX-монітор завис на перевірці і був автоматично перезапущений.", admin)
+        except Exception:
+            pass
+    os._exit(1)
+
+
 def run_once(profiles, test_mode=False, only_profile_id=None):
     start_time = datetime.now()
     print(f"=== Початок перевірки: {start_time.strftime('%Y-%m-%d %H:%M:%S')} ===")
@@ -583,10 +600,15 @@ def main(profiles, test_mode=False, loop=False, only_profile_id=None):
     print(f"Запускаю моніторинг у режимі циклу: перевірка кожні {CHECK_INTERVAL_MIN_SECONDS}-{CHECK_INTERVAL_MAX_SECONDS} сек (випадково). Зупинити - Ctrl+C.")
     while True:
         start = time.time()
+        watchdog = threading.Timer(RUN_WATCHDOG_SECONDS, _watchdog_kill)
+        watchdog.daemon = True
+        watchdog.start()
         try:
             run_once(profiles, test_mode=False, only_profile_id=only_profile_id)
         except Exception as e:
             log_error(f"Неочікувана помилка під час перевірки: {e}")
+        finally:
+            watchdog.cancel()
 
         elapsed = time.time() - start
         target_interval = random.uniform(CHECK_INTERVAL_MIN_SECONDS, CHECK_INTERVAL_MAX_SECONDS)
