@@ -269,6 +269,8 @@ def fetch_listings(search_url, debug_tag=""):
         # то окремим рядком параметрів під ним - тому шукаємо по всьому тексту картки.
         card_text = card.get_text(" ", strip=True)
         room_count = extract_room_count(card_text)
+        area_match = re.search(r"(\d+(?:[.,]\d+)?)\s*м²", card_text)
+        area = area_match.group(1) if area_match else None
 
         listing_id = extract_listing_id(full_url)
 
@@ -279,6 +281,7 @@ def fetch_listings(search_url, debug_tag=""):
             "url": full_url,
             "location": location,
             "rooms": room_count,
+            "area": area,
         })
 
     return listings
@@ -310,11 +313,12 @@ def listing_matches_rooms(item, profile):
 
 def send_notification(item, chat_ids, test_mode=False):
     prefix = "🧪 [ТЕСТ] " if test_mode else ""
-    location_line = f"📍 {item['location']}\n" if item.get("location") else ""
+    location_line = f"📍 {html.escape(item['location'])}\n" if item.get("location") else ""
+    area_part = f" · 📐 {item['area']} м²" if item.get("area") else ""
     text = (
-        f"{prefix}🏠 <b>{item['title']}</b>\n"
+        f"{prefix}🏠 <b>{html.escape(item['title'])}</b>\n"
         f"{location_line}"
-        f"💰 {item['price']}\n"
+        f"💰 {html.escape(item['price'])}{area_part}\n"
         f"🔗 {item['url']}"
     )
     for chat_id in chat_ids:
@@ -424,6 +428,7 @@ def run_profile(profile, test_mode=False):
         print(f"Знайдено нових оголошень: {len(new_listings)}")
         for item in new_listings:
             send_notification(item, chat_ids, test_mode=False)
+        stat_add("olx_sent", len(new_listings))
     else:
         print("Нових оголошень немає.")
 
@@ -533,9 +538,59 @@ def run_channels(profile):
             message = f"📢 <b>{html.escape(title)}</b>\n{body}\n🔗 https://t.me/{post['id']}"
             for chat_id in chat_ids:
                 send_telegram_message(message, chat_id)
+            stat_add("chan_sent")
 
     with open(seen_path, "w", encoding="utf-8") as f:
         json.dump(list(seen), f)
+
+
+STATS_FILE = os.path.join(DATA_DIR, "stats.json")
+DIGEST_HOUR = 21  # о котрій (за Києвом) надсилати щоденний звіт адміну
+
+
+def _stats_load():
+    today = datetime.now(ACTIVE_HOURS_TZ).strftime("%Y-%m-%d")
+    try:
+        with open(STATS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        data = {}
+    if data.get("date") != today:
+        data = {"date": today, "digest_date": data.get("digest_date")}
+    return data
+
+
+def _stats_save(data):
+    try:
+        with open(STATS_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+    except Exception as e:
+        log_error(f"Не вдалося зберегти статистику: {e}")
+
+
+def stat_add(key, n=1):
+    data = _stats_load()
+    data[key] = data.get(key, 0) + n
+    _stats_save(data)
+
+
+def maybe_send_daily_digest():
+    """Раз на добу (після DIGEST_HOUR за Києвом) шле адміну короткий звіт,
+    щоб було видно, що бот живий, навіть якщо нових квартир не було."""
+    if not ADMIN_CHAT_IDS or datetime.now(ACTIVE_HOURS_TZ).hour < DIGEST_HOUR:
+        return
+    data = _stats_load()
+    if data.get("digest_date") == data["date"]:
+        return
+    text = (
+        "📊 OLX-монітор працює.\n"
+        f"За сьогодні: перевірок {data.get('checks', 0)}, "
+        f"надіслано з OLX {data.get('olx_sent', 0)}, з каналів {data.get('chan_sent', 0)}."
+    )
+    for admin in ADMIN_CHAT_IDS:
+        send_telegram_message(text, admin)
+    data["digest_date"] = data["date"]
+    _stats_save(data)
 
 
 RUN_WATCHDOG_SECONDS = 420  # якщо одна перевірка триває довше - вважаємо, що вона зависла
@@ -564,6 +619,7 @@ def run_once(profiles, test_mode=False, only_profile_id=None):
         print("=== Кінець перевірки (пропущено, нічний час) ===\n")
         return
 
+    stat_add("checks")
     try:
         for profile in profiles:
             if only_profile_id and profile["id"] != only_profile_id:
@@ -577,6 +633,10 @@ def run_once(profiles, test_mode=False, only_profile_id=None):
                     run_channels(profile)
                 except Exception as e:
                     log_error(f"Неочікувана помилка в каналах профілю '{profile['id']}': {e}")
+        try:
+            maybe_send_daily_digest()
+        except Exception as e:
+            log_error(f"Помилка щоденного звіту: {e}")
     finally:
         finish_time = datetime.now()
         duration = (finish_time - start_time).total_seconds()
