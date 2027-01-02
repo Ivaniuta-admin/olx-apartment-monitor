@@ -31,6 +31,10 @@
       "Poltava_Rieltor",
       "arenda_nedvizhimost_kvartiry",
       "An_Garmonia_Poltava"
+    ],
+    "sites": [
+      "ria",
+      "rieltor"
     ]
   }
 ]
