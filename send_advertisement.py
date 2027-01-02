@@ -37,8 +37,8 @@ CHECK_INTERVAL_MAX_SECONDS = 180  # максимальний інтервал м
 # Робочі години (за київським часом) - поза цим вікном скрипт не перевіряє
 # оголошення і нічого не шле. Автоматично враховує перехід на літній/зимовий час.
 ACTIVE_HOURS_TZ = ZoneInfo("Europe/Kyiv")
-ACTIVE_HOUR_START = 8   # 08:00 включно
-ACTIVE_HOUR_END = 22    # до 22:00 (не включно)
+ACTIVE_HOUR_START = 7     # 07:00 включно
+ACTIVE_HOUR_END = 23.5    # до 23:30 (не включно)
 
 ERROR_LOG = os.path.join(SCRIPT_DIR, "olx_monitor_error.log")
 LOCK_FILE = os.path.join(SCRIPT_DIR, "olx_monitor.lock")
@@ -46,7 +46,7 @@ LOCK_FILE = os.path.join(SCRIPT_DIR, "olx_monitor.lock")
 
 def is_within_active_hours():
     now = datetime.now(ACTIVE_HOURS_TZ)
-    return ACTIVE_HOUR_START <= now.hour < ACTIVE_HOUR_END
+    return ACTIVE_HOUR_START <= now.hour + now.minute / 60 < ACTIVE_HOUR_END
 
 
 def log_error(message):
@@ -778,7 +778,7 @@ def run_sites(profile):
 
 
 STATS_FILE = os.path.join(DATA_DIR, "stats.json")
-DIGEST_HOUR = 21  # о котрій (за Києвом) надсилати щоденний звіт адміну
+DIGEST_HOUR = 23  # о котрій (за Києвом) надсилати щоденний звіт адміну
 
 
 def _stats_load():
@@ -849,7 +849,7 @@ def run_once(profiles, test_mode=False, only_profile_id=None):
     if not test_mode and not is_within_active_hours():
         kyiv_now = datetime.now(ACTIVE_HOURS_TZ)
         print(f"Зараз {kyiv_now.strftime('%H:%M')} за Києвом - поза робочими годинами "
-              f"({ACTIVE_HOUR_START}:00-{ACTIVE_HOUR_END}:00), перевірку пропускаю.")
+              "(07:00-23:30), перевірку пропускаю.")
         print("=== Кінець перевірки (пропущено, нічний час) ===\n")
         return
 
